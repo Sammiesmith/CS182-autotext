@@ -1,0 +1,591 @@
+\href{/}{jeremybernste.in}
+
+\begin{itemize}
+\tightlist
+\item
+  \href{/research/}{research}
+\item
+  \href{/teaching/}{teaching}
+\item
+  \href{/writing/}{writing}
+\item
+  \href{/cv/}{cv}
+\end{itemize}
+
+\section{Deriving Muon}\label{deriving-muon}
+
+Boston, 7 Mar 2025
+
+Particle tracks in a bubble chamber. \emph{Fermilab.}
+
+We recently proposed \emph{Muon} : a new neural net optimizer. Muon has
+garnered attention for its excellent practical performance: it was used
+to set \href{https://github.com/KellerJordan/modded-nanogpt}{NanoGPT
+speed records} leading to
+\href{https://arxiv.org/abs/2502.16982}{interest from the big labs}.
+
+What makes Muon particularly special to me is that we derived the core
+numerical methods from an exact theoretical principle. This is in
+contrast to popular optimizers like
+\href{https://arxiv.org/abs/1412.6980}{Adam}, which have more heuristic
+origins and
+\href{https://kellerjordan.github.io/posts/muon/\#results}{often
+converge slower than Muon}. In this post, I will walk through a
+derivation of Muon. I hope this will provide context that may help
+researchers extend the methods to new layer types and beyond.
+
+While this post focuses on the theory behind Muon, I recommend checking
+out \href{https://kellerjordan.github.io/posts/muon/}{Keller's post} to
+learn more about the algorithm---including the substantial ingenuity
+that went into making the implementation run fast.
+
+📘 \emph{Muon is joint work with Keller Jordan, Yuchen Jin, Vlado Boza,
+Jiacheng You, Franz Cesista and Laker Newhouse. Keller's write-up is
+online\href{https://kellerjordan.github.io/posts/muon/}{here}.}
+
+\subsection{What is Muon?}\label{what-is-muon}
+
+Muon is an optimizer specifically designed for
+\textbackslash(\mathsf{Linear}\textbackslash) neural network layers. By
+\textbackslash(\mathsf{Linear}\textbackslash), I mean layers that take
+an input vector \textbackslash(x\textbackslash) and multiply by a weight
+matrix \textbackslash(W\textbackslash) to return an output vector
+\textbackslash(y = W x\textbackslash). There is also an expectation that
+the vectors \textbackslash(x\textbackslash) and
+\textbackslash(y\textbackslash) are ``dense'' activation vectors,
+meaning the entries are close to unit size. This latter requirement
+separates the \textbackslash(\mathsf{Linear}\textbackslash) layer from,
+say, an \textbackslash(\mathsf{Embedding}\textbackslash) layer that
+takes one-hot inputs.
+
+The \textbf{Linear} layer is an important building block in neural
+networks.
+
+While it may seem suprising---and it is certainly non-standard---to use
+different optimizers for different layer types, this is part of our
+\href{https://modula.systems}{broader mission} to ``modularize'' the
+theory of deep learning. The idea is to break up the architecture into
+building blocks, derive theory and algorithms for each separate piece,
+then work out how to glue the pieces together at the end.
+
+The Lego Transformer. Thanks to Idan Shenfeld for letting me play with
+this.
+
+To handle individual layers, our idea is to normalize the weight updates
+in a clever way so that, given the structure of the inputs, the weight
+updates automatically induce a desirable effect on the outputs. As a
+community, we have invested so much effort into thinking about how to
+normalize the activations: think
+\href{https://arxiv.org/abs/1502.03167}{batch norm},
+\href{https://arxiv.org/abs/1607.06450}{layer norm},
+\href{https://arxiv.org/abs/1910.07467}{RMS norm}, etc. Why not also
+consider how the weights and weight updates influence the activations?
+
+📚 \emph{A major thesis of our work on
+the\href{https://arxiv.org/abs/2405.14813}{modular norm} is that
+different layer types require different optimization logic. Our followup
+work on \href{https://arxiv.org/abs/2410.21265}{modular duality}
+provides a framework for deriving optimizers for any layer type, and
+shows how to glue the pieces together to build one global optimizer. }
+
+\subsection{Muon in four steps}\label{muon-in-four-steps}
+
+Okay, time to focus! Back to Muon! In this post, we are going to derive
+the following version of the Muon update rule:
+
+\textbackslash{[}W \gets W -
+\eta \times \sqrt{\frac{\texttt{fan-out}}{\texttt{fan-in}}}
+\times \mathrm{NewtonSchulz}(\nabla\_W \mathcal{L}).\textbackslash{]}
+
+To unpack this expression:
+
+\begin{itemize}
+\tightlist
+\item
+  the scalar parameter \textbackslash(\eta\textbackslash) sets the step
+  size;
+\item
+  \textbackslash(\texttt{fan-out}\textbackslash) and
+  \textbackslash(\texttt{fan-in}\textbackslash) are the dimensions of
+  the weight matrix \textbackslash(W\textbackslash);
+\item
+  \textbackslash(\nabla\_W \mathcal{L}\textbackslash) is the gradient of
+  the loss \textbackslash(\mathcal{L}\textbackslash) with respect to the
+  weights \textbackslash(W\textbackslash);
+\item
+  \textbackslash(\mathrm{NewtonSchulz}\textbackslash) is an
+  orthogonalization routine---I'll explain later!
+\end{itemize}
+
+In practice, Muon uses a
+\href{https://x.com/YouJiacheng/status/1895025349920202817}{slightly
+different dimensional pre-factor}, but
+\href{https://x.com/jxbz/status/1846188906733044029}{I'd actually
+expect} the one here \href{https://arxiv.org/abs/2310.17813}{to scale
+better}. The other difference is that in the Python implementation we
+apply Newton-Schulz to the momentum (essentially a running average of
+gradients) instead of to the gradient itself.
+
+\subsection{Step 1: Metrizing the linear
+layer}\label{step-1-metrizing-the-linear-layer}
+
+First, we will \emph{metrize} the linear layer: that is, we will equip
+the inputs, weights and outputs with relevant measures of size. This
+will help us control the sizes of these quantities and also their
+updates through training.
+
+In a neural network, a linear layer is intended to map from ``dense''
+input vectors to ``dense'' output vectors. By ``dense'', we mean that
+the average size of the entries is around one. We can quantify the
+average size of the entries using the \emph{root-mean-square (RMS) norm}
+:
+
+\textbackslash{[}\textbar v\textbar\_\{\text{RMS}\} :=
+\sqrt{\frac{1}{d}\sum_{i=1}^d v_i^2} = \sqrt{\frac{1}{d}}
+\times \textbar v\textbar\_2,\textbackslash{]}
+
+where \textbackslash(d\textbackslash) is the dimension of the vector
+\textbackslash(v\textbackslash). The second equality states that the RMS
+norm is a normalized version of the Euclidean norm. If all the entries
+of a vector are \textbackslash(\pm 1\textbackslash), then the RMS norm
+of the vector is one.
+
+Now, we ask the question: \emph{how can a weight matrix affect the RMS
+norm of its outputs, given that we know the RMS norm of its inputs?} To
+answer this question, we need a tool known as the \emph{operator norm}
+of a matrix.
+
+The operator norm tells us how much a matrix can stretch an input
+vector.
+
+The RMS-to-RMS operator norm is defined as the maximum amount by which a
+matrix can increase the average entry-size of its inputs:
+
+\textbackslash{[}\textbar W\textbar{}\emph{\{\text{RMS} \to \text{RMS}\}
+:= \max}\{x \neq 0\} \frac{\|Wx\|_{\text{RMS}}}{\|x\|_{\text{RMS}}} =
+\sqrt{\frac{\texttt{fan-in}}{\texttt{fan-out}}}
+\times \textbar W\textbar\_*\textbackslash{]}
+
+The second equality says that the RMS-to-RMS operator norm is equivalent
+to a normalized version of the spectral norm
+\textbackslash(\textbar{}\cdot\textbar\_*\textbackslash) of the matrix.
+The spectral norm is the largest singular value of the matrix.
+
+📕 \emph{The idea of equipping linear layers with the RMS-to-RMS
+operator norm comes from Appendix E of my
+paper\href{https://arxiv.org/abs/2310.17813}{``A Spectral Condition for
+Feature Learning''} with Greg Yang and Jamie Simon.}
+
+\subsection{Step 2: Perturbing the linear
+layer}\label{step-2-perturbing-the-linear-layer}
+
+We train a neural network by updating the weight matrices. These weight
+updates lead to changes in the layer outputs. In this step of the
+derivation, we will show that the operator norm of the weight update
+allows us to bound how much the outputs can change in response.
+
+Consider applying an update \textbackslash(\Delta W\textbackslash) to
+the weights of a linear layer. The resulting change in output
+\textbackslash(\Delta y\textbackslash) is given by:
+
+\textbackslash{[}\Delta y = (W + \Delta W)x - Wx = \Delta W
+x.\textbackslash{]}
+
+We can bound the size of the output perturbation
+\textbackslash(\textbar{}\Delta y\textbar{}\emph{\{\text{RMS}\}\textbackslash)
+in terms of the size of the weight perturbation
+\textbackslash(\textbar{}\Delta W\textbar{}}\{\text{RMS}
+\to \text{RMS}\}\textbackslash) just by applying the definition of the
+RMS-to-RMS operator norm:
+
+\textbackslash{[}\textbar{}\Delta y\textbar{}\emph{\{\text{RMS}\} =
+\textbar{}\Delta W x\textbar{}}\{\text{RMS}\}
+\leq \textbar{}\Delta W\textbar{}\emph{\{\text{RMS} \to \text{RMS}\}
+\times \textbar x\textbar{}}\{\text{RMS}\}.
+\tag{$\star$}\textbackslash{]}
+
+A good way to think about this inequality is as the very simplest
+example of a more general idea: connecting the size of the weight update
+to the amount of change induced in the resulting function.
+
+📗 \emph{I started working on this idea of connecting weight space
+change to function space change through inequalities in my
+paper\href{https://arxiv.org/abs/2002.03432}{``On the Distance Between
+two Neural Networks and the Stability of Learning''} with Arash Vahdat,
+Yisong Yue and Ming-Yu Liu. The most advanced version of this idea
+currently appears in our paper on the
+\href{https://arxiv.org/abs/2405.14813}{modular norm} with Tim Large,
+Yang Liu, Minyoung Huh, Hyojin Bahng and Phillip Isola.}
+
+\subsection{Step 3: Dualizing the
+gradient}\label{step-3-dualizing-the-gradient}
+
+For the third step in the derivation, we consider choosing a weight
+update to maximize the linear improvement in loss
+\textbackslash(\mathcal{L}\textbackslash) while maintaining a bound on
+the amount that the outputs can change in response. The rationale is
+that if the weight update makes the layer outputs change too much, this
+could de-stabilize the overall network. In symbols, we would like to
+solve:
+
+\textbackslash{[}\min\_\{\Delta W\} ;\langle \nabla\emph{W \mathcal{L},
+\Delta W \rangle \quad \text{subject to}
+\quad \textbar{}\Delta y\textbar{}}\{\text{RMS}\}
+\leq \eta.\textbackslash{]}
+
+To construct a proxy for solving this problem, we can apply inequality
+\textbackslash((\star)\textbackslash) from the previous section to
+switch from controlling the size of the output change to directly
+controlling the size of the weight update itself. If the input has size
+\textbackslash(\textbar x\textbar\_\{\text{RMS}\} \leq 1\textbackslash),
+we obtain the following problem as a proxy:
+
+\textbackslash{[}\min\_\{\Delta W\} ;\langle \nabla\emph{W \mathcal{L},
+\Delta W \rangle \quad \text{subject to}
+\quad \textbar{}\Delta W\textbar{}}\{\text{RMS} \to \text{RMS}\}
+\leq \eta. \tag{$\dagger$}\textbackslash{]}
+
+In words: let's minimize the linearized loss while controlling the size
+of the weight update. Seems reasonable! We refer to solving
+\textbackslash((\dagger)\textbackslash) as ``dualizing the gradient''
+under the RMS-to-RMS operator norm. If the gradient has singular value
+decomposition (SVD) given by \textbackslash(\nabla\_W \mathcal{L} = U
+\Sigma V\^{}\top\textbackslash), then
+\textbackslash((\dagger)\textbackslash) is solved by:
+
+\textbackslash{[}\Delta W = -
+\eta \times \sqrt{\frac{\texttt{fan-out}}{\texttt{fan-in}}}
+\times UV\^{}\top. \tag{$\S$}\textbackslash{]}
+
+In words: we keep the singular vectors of the gradient but throw away
+the magnitudes of the singular values. This corresponds to
+``orthogonalizing'' the gradient. A sanity check that this is a sensible
+operation is to see that the update \textbackslash((\S)\textbackslash)
+encourages inequality \textbackslash((\star)\textbackslash) to hold
+tightly, meaning that the update tries to saturate the bound on the
+change in output. Later on, we will see that this property leads to
+learning rate transfer across width.
+
+One challenge remains before we can turn the update rule
+\textbackslash((\S)\textbackslash) into a workable algorithm.
+Orthogonalizing the gradient would naïvely require computing the SVD of
+the gradient, which seems too expensive to be practical at large-scale.
+But fear not, we shall develop a workaround!
+
+📙 \emph{The idea of dualizing linear layers under the RMS-to-RMS
+operator norm comes from my
+paper\href{https://arxiv.org/abs/2410.21265}{``Modular Duality in Deep
+Learning''} with Laker Newhouse. An earlier draft is
+\href{https://openreview.net/forum?id=JimfKP7qrU}{available here}. Many
+ideas in this paper were developed with Tim Large before he ran off to
+Silicon Valley.}
+
+\subsection{Step 4: Dualizing fast via
+Newton-Schulz}\label{step-4-dualizing-fast-via-newton-schulz}
+
+The final step in the derivation is to work out a fast means of
+performing the gradient orthogonalization step:
+
+\textbackslash{[}\nabla\_W \mathcal{L} = U
+\Sigma V\textsuperscript{\top \mapsto UV}\top.\textbackslash{]}
+
+We proposed performing this step via a so-called ``Newton-Schulz''
+iteration. The main idea underlying the technique is that odd matrix
+polynomials \textbackslash(p(X)\textbackslash) ``commute'' with the SVD.
+In other words, for an odd polynomial
+
+\textbackslash{[}p(X) := a \cdot X + b \cdot XX\^{}\top X + c
+\cdot XX\^{}\top X X\^{}\top X + \cdots,\textbackslash{]}
+
+applying \textbackslash(p\textbackslash) to the matrix
+\textbackslash(X\textbackslash) is equivalent to applying
+\textbackslash(p\textbackslash) directly to the singular values of
+\textbackslash(X\textbackslash) and then putting the singular vectors
+back together:
+
+\textbackslash{[}p(X) = p(U \Sigma V\^{}\top) = U p(\Sigma)
+V\^{}\top.\textbackslash{]}
+
+To orthogonalize a matrix, we would like to set all the singular values
+to one. Since all the singular values are positive, we can think of this
+as applying the \emph{sign function} to the singular values. While the
+sign function is an odd function, it is unfortunately not a polynomial.
+However, we can produce low-order odd polynomials that converge to the
+sign function when iterated. A simple example
+\href{https://epubs.siam.org/doi/10.1137/0707031}{(Kovarik, 1970)} is
+the cubic polynomial:
+
+\textbackslash{[}p\_3(\Sigma) := \frac{3}{2} \cdot \Sigma - \frac{1}{2}
+\cdot \Sigma \Sigma\^{}\top \Sigma.\textbackslash{]}
+
+To visualize this cubic, we plot the scalar function \textbackslash(y =
+p\_3(x)\textbackslash) on the left. And on the right, we plot the cubic
+composed with itself 5 times to obtain \textbackslash(y = p\_3\circ p\_3
+\circ p\_3 \circ p\_3 \circ p\_3(x)\textbackslash). Notice that the
+iterated cubic starts to resemble the sign function in the neighbourhood
+of the origin:
+
+In fact, \textbackslash(p\_3 \circ p\_3 \circ p\_3
+\circ \cdots \circ p\_3 (\Sigma)\textbackslash) will converge to
+\textbackslash(\mathrm{sign}(\Sigma)\textbackslash) so long as the
+initial singular values are normalized to be less than
+\textbackslash(\sqrt{3}\textbackslash). We call this a ``Newton-Schulz
+iteration'' following the terminology of
+\href{https://convexoptimization.com/TOOLS/procrust94.pdf}{Nick Higham}.
+
+All that remains is to combine update rule
+\textbackslash((\S)\textbackslash) with a Newton-Schulz iteration,
+\emph{et voilà} ---we have derived our version of Muon!
+
+📗 \emph{I worked out the idea of dualizing the gradient via
+Newton-Schulz in close collaboration with Tim Large. I wrote down the
+idea in Appendix A of my
+paper\href{https://arxiv.org/abs/2409.20325}{Old optimizer, new norm: An
+anthology} with Laker Newhouse. We also came up with the idea of
+graphically tuning the Newton-Schulz coefficients to accelerate the
+convergence. Tuning the coefficients and sharing the results via
+\href{https://www.desmos.com/}{Desmos} became an important practical and
+social aspect of the
+\href{https://github.com/KellerJordan/modded-nanogpt}{NanoGPT speedrun},
+with researchers from all over the world
+\href{https://x.com/YouJiacheng/status/1893704552689303901}{sharing
+their Newton-Schulz coefficients}.} For further reading, I wrote up a
+page on Newton-Schulz for the
+\href{https://docs.modula.systems/algorithms/newton-schulz}{Modula
+docs}.
+
+\subsection{Payoff \#1: Fast training with automatic learning rate
+transfer}\label{payoff-1-fast-training-with-automatic-learning-rate-transfer}
+
+Phew, that was a lot of work! But we are finally ready to see the
+payoff. The first payoff is that dualizing the gradient under the
+RMS-to-RMS operator norm leads to both fast and scalable training. The
+following plot shows that dualizing the gradient under the RMS-to-RMS
+norm leads to learning rate transfer across width \emph{and} a much
+better final loss than training with Adam.
+
+Training MLPs on CIFAR. Dualized training is both faster than
+conventional training and leads to automatic learning rate transfer
+across width. SP stands for standard parameterization and μP stands for
+maximal update parameterization. Thanks to Laker Newhouse for running
+this experiment.
+
+The reason that dualizing the gradient in the RMS-to-RMS operator norm
+leads to learning rate transfer across width is that the dualized
+updates encourage inequality \textbackslash((\star)\textbackslash) to
+hold tightly, meaning that the updates try to induce a controlled amount
+of RMS output change independent of width.
+
+There was already a well-known technique for achieving learning rate
+transfer across width: the so-called
+\href{https://proceedings.mlr.press/v139/yang21c.html}{\emph{maximal
+update parameterization}}, or μP for short. We have shown that the μP
+learning rate scaling is obtained automatically by dualizing the
+gradient in the ``correct'' norm. As such, I believe that μP and Muon
+are really two sides of the same coin.
+
+📘 \emph{We wrote down the general idea of using normalized updates to
+obtain learning rate transfer in my
+paper\href{https://arxiv.org/abs/2002.03432}{``On the Distance Between
+two Neural Networks and the Stability of Learning''} with Arash Vahdat,
+Yisong Yue and Ming-Yu Liu. The idea that dualizing linear layers under
+the RMS-to-RMS operator leads to both learning rate transfer and faster
+training is from my paper
+\href{https://arxiv.org/abs/2410.21265}{``Modular Duality in Deep
+Learning''} with Laker Newhouse.}
+
+\subsection{Payoff \#2: Simpler numerical
+properties}\label{payoff-2-simpler-numerical-properties}
+
+A more subtle payoff is that Muon has somewhat simpler numerical
+properties than other optimizers. To visualize this, I ran an experiment
+inspired by \href{https://arxiv.org/abs/2012.02550}{Jesus et al.~(2020)}
+where we watermark an initial weight matrix with the letter ``a'' and
+then track the erasure of the watermark as we train. This allows us to
+visually tell how much the weights move through training.
+
+In the following plot, we show the final visibility of the watermark
+after training with both dualized and non-dualized updates over a range
+of different learning rates. As can be seen, not only does dualized
+training converge faster, but it also leads to faster erasure of the
+watermark.
+
+Dualized training converges faster and erases the watermark faster. I
+wrote up a thorough explanation for this effect in the
+\href{https://docs.modula.systems/examples/weight-erasure}{Modula docs}.
+
+I believe this experiment underscores how properly metrized and dualized
+deep learning can have an impact on the kinds of number systems and
+precision levels we use to represent and train neural networks.
+
+This effect also has theoretical implications. Many researchers took the
+observation that the weight entries seem to hardly move in standard
+training as evidence that it was safe to study deep learning in a
+\href{https://arxiv.org/abs/1902.06720}{linearized regime around the
+initialization}. This is the so-called
+\href{https://arxiv.org/abs/1806.07572}{neural tangent kernel (NTK)
+regime}. But the weight erasure experiment shows that in dualized
+training the weights can move substantially from their initial values.
+
+📕 \emph{The weight erasure experiment is currently only written up in
+full in
+the\href{https://docs.modula.systems/examples/weight-erasure}{Modula
+docs}. We mention the effect verbally in the discussion section of my
+paper on \href{https://arxiv.org/abs/2410.21265}{Modular Duality in Deep
+Learning} with Laker Newhouse.}
+
+\subsection{Related work}\label{related-work}
+
+There have been a couple of papers from the past decade that also had
+the idea of orthogonalizing and dualizing the gradients in deep learning
+optimization. I highly recommend checking out the following two papers:
+
+\begin{itemize}
+\tightlist
+\item
+  \href{https://papers.nips.cc/paper_files/paper/2015/hash/f50a6c02a3fc5a3a5d4d9391f05f3efc-Abstract.html}{Stochastic
+  spectral descent (2015)} by David Carlson, Edo Collins, Ya-Ping Hsieh,
+  Lawrence Carin \& Volkan Cevher.
+\item
+  \href{https://arxiv.org/abs/1708.00523}{Duality structure gradient
+  descent (2017)} by Thomas Flynn.
+\end{itemize}
+
+We had the idea for spectral norm dualization independently of these
+papers. That said, our main theoretical novelties in hindsight are to
+propose using the Newton-Schulz iteration to enable very fast
+orthogonalization on GPUs, and to propose using the RMS-to-RMS operator
+norm instead of the spectral norm, leading to learning rate transfer
+across width.
+
+It is also important to credit the proponents and developers of the
+Shampoo optimizer. The kinds of numerical routines used inside Shampoo
+are what \href{https://x.com/jxbz/status/1821610272454537459}{made me
+realize back in August 2024} that orthogonalization could be feasible on
+GPUs at scale. Check out the following papers:
+
+\begin{itemize}
+\tightlist
+\item
+  \href{https://arxiv.org/abs/2002.09018}{Scalable Second Order
+  Optimization for Deep Learning (2020)} by Rohan Anil, Vineet Gupta,
+  Tomer Koren, Kevin Regan \& Yoram Singer.
+\item
+  \href{https://arxiv.org/abs/2309.06497}{A Distributed Data-Parallel
+  PyTorch Implementation of the Distributed Shampoo Optimizer for
+  Training Neural Networks At-Scale (2023)} by Hao-Jun Michael Shi et
+  al.
+\end{itemize}
+
+Finally, I must mention the AlgoPerf competition. It feels like it
+breathed fresh life into the field of deep learning optimization, and
+spurred me to \href{https://x.com/jxbz/status/1819846348130418706}{take
+a closer look at Shampoo}. Check out the two write-ups from the team:
+
+\begin{itemize}
+\tightlist
+\item
+  \href{https://arxiv.org/abs/2306.07179}{Benchmarking Neural Network
+  Training Algorithms (2023)} by George Dahl et al.
+\item
+  \href{https://openreview.net/forum?id=CtM5xjRSfm}{Accelerating neural
+  network training: An analysis of the AlgoPerf competition (2025)} by
+  Priya Kasimbeg et al.
+\end{itemize}
+
+If you are interested to find more papers on this topic, I am collating
+a reading list on the
+\href{https://docs.modula.systems/intro/reading-list}{Modula docs}. Let
+me know if I should add anything!
+
+\subsection{Conclusion: The geometry of neural
+networks}\label{conclusion-the-geometry-of-neural-networks}
+
+To summarize, in this post:
+
+\begin{itemize}
+\tightlist
+\item
+  we derived a version of Muon in four steps;
+\item
+  we showed the resulting method leads to scalable and fast training;
+\item
+  we showed the resulting method has novel numerical properties.
+\end{itemize}
+
+I want to finish the post by discussing what I see as the bigger picture
+here.
+
+For a long time, neural networks felt to me like inscrutable beasts. A
+tangled web of complicated interacting effects: high-dimensional spaces,
+tensors, compositionality, stochasticity\ldots{} You name it! The
+analytical tools we had at our disposal felt inadequate in the face of
+this complexity.
+
+I am now feeling more optimistic that we can in fact disentangle this
+complicated web and formalize a neural network as a set of precise
+mathematical concepts with understood interactions. I see this as the
+long-term goal of the \href{https://modula.systems/}{Modula project}. I
+have been lucky to work with some of the best scientists and
+mathematicians in the world to get to this point.
+
+Can we distentangle neural networks into precise mathematical concepts?
+
+One of these important mathematical concepts is the idea of
+\emph{geometry}. There is an old and deep connection between
+optimization and geometry, with different notions of distance leading to
+different optimization theories:
+
+Different notions of distance lead to different optimization theories.
+
+In Muon, we are exploiting the geometry of a matrix that acts as a
+linear operator between RMS-normed vector spaces. In particular, we
+build on a geometric connection between distance in weight space and
+distance in function space. We have already put significant work into
+extending this idea to general network architectures: starting with my
+work on \href{https://arxiv.org/abs/2002.03432}{deep relative trust} and
+leading up to our most recent work on the
+\href{https://arxiv.org/abs/2405.14813}{modular norm} and
+\href{}{modular duality}. I am excited to see where this work goes from
+here!
+
+\subsection{Citing this blog post}\label{citing-this-blog-post}
+
+To cite this blog post, you can use the following BibTeX entry:
+
+Copied!
+
+\begin{verbatim}
+@misc{bernstein2025deriving,
+  author = {Jeremy Bernstein},
+  title = {Deriving Muon},
+  url = {https://jeremybernste.in/writing/deriving-muon},
+  year = {2025}
+}
+\end{verbatim}
+
+The official citation for the Muon optimizer is:
+
+Copied!
+
+\begin{verbatim}
+@misc{jordan2024muon,
+  author = {Keller Jordan and Yuchen Jin and Vlado Boza and Jiacheng You and Franz Cesista and Laker Newhouse and Jeremy Bernstein},
+  title = {Muon: An optimizer for hidden layers in neural networks},
+  url = {https://kellerjordan.github.io/posts/muon/},
+  year = {2024}
+}
+\end{verbatim}
+
+Python code for Muon is available
+\href{https://github.com/KellerJordan/muon}{here}.
+
+\subsection{Acknowledgements}\label{acknowledgements}
+
+I am grateful to Phillip Isola, Laker Newhouse, Isha Puri and Akarsh
+Kumar for helpful discussions and feedback on this blog post. I am
+extremely grateful to Phillip Isola for granting me the freedom to
+pursue this research. Thanks to Jyo Pari for doing the lego transformer
+photo shoot with me.
+
+Please enable JavaScript to view the comments.
